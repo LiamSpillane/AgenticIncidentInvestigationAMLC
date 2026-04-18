@@ -24,7 +24,6 @@ from typing import AsyncGenerator
 
 import logging
 
-import anthropic
 import httpx
 
 logger = logging.getLogger("agent")
@@ -41,8 +40,6 @@ from pydantic import BaseModel
 BACKEND_URL   = os.getenv("BACKEND_URL",       "http://localhost:8000")
 LOG_FILE      = os.getenv("LOG_FILE",          "/logs/app.log")
 SOURCE_FILE   = os.getenv("SOURCE_FILE",       "/source/main.py")
-ANTHROPIC_KEY = os.getenv("ANTHROPIC_API_KEY", "")
-OPENAI_KEY    = os.getenv("OPENAI_API_KEY",    "")
 GOOGLE_KEY    = os.getenv("GOOGLE_API_KEY",    "")
 
 # ---------------------------------------------------------------------------
@@ -71,8 +68,6 @@ ANOMALY_THRESHOLDS = {
 # API clients
 # ---------------------------------------------------------------------------
 
-anthropic_async = anthropic.AsyncAnthropic(api_key=ANTHROPIC_KEY) if ANTHROPIC_KEY else None
-openai_client   = AsyncOpenAI(api_key=OPENAI_KEY) if OPENAI_KEY else None
 gemini_client   = AsyncOpenAI(
     api_key=GOOGLE_KEY,
     base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
@@ -89,7 +84,11 @@ async def read_source_file() -> str:
     # HINTS: 
     #   1. Use a try-except block to handle file read errors gracefully. If the file is not found, return a string indicating the issue.
     #   2. Return f_stream.read() after opening the file using a 'with' statement.
-    pass
+    try:
+        with open(SOURCE_FILE) as f:
+            return f.read()
+    except Exception as e:
+        return f"Source file not found at {SOURCE_FILE}"
 
 async def get_metrics() -> str:
     async with httpx.AsyncClient() as http:
@@ -194,7 +193,11 @@ _TOOL_DEFS = [
     # 2. The description should tell the LLM *when* to use this tool
     #    (e.g. "Read the backend source code to inspect the implementation and identify the root cause of code bugs.").
     # 3. This tool takes no parameters, so input_schema is: {"type": "object", "properties": {}}
-
+    {
+        "name": "read_source_file",
+        "description": "Read the backend source code (main.py) to inspect the implementation and identify the root cause of code bugs.",
+        "input_schema": {"type": "object", "properties": {}}
+    },
     {
         "name": "reset_service",
         "description": (
@@ -205,8 +208,6 @@ _TOOL_DEFS = [
         "input_schema": {"type": "object", "properties": {}},
     },
 ]
-
-CLAUDE_TOOLS = _TOOL_DEFS
 
 OPENAI_TOOLS = [
     {
@@ -236,6 +237,12 @@ the root cause. You are NOT told what is wrong — you must figure it out.
 # 2. Tool safety rules: Which tools are safe to call freely?
 #    Which tools are dangerous and need human approval? (reset_service)
 # 3. When should the agent read source code? (e.g. when it finds exceptions in logs)
+
+Investigation Strategy:
+1. Check health and metrics to understand current state.
+2. Search logs for errors, warnings, and patterns related to the anomaly.
+3. Read source code when logs suggest a code-level issue (exceptions, tracebacks, etc.).
+4. Correlate findings and recomment remediation steps.
 
 When you find exceptions or tracebacks in the logs, ALWAYS read the source code to find the
 exact line causing the error. If the root cause is a code defect, include a specific fix:
@@ -279,49 +286,6 @@ class TurnResult:
     text:       str | None
     tool_calls: list[ToolCall]
     done:       bool
-
-
-class ClaudeSession:
-    """Maintains Claude-format message history and calls the Anthropic API."""
-
-    def __init__(self):
-        self.messages: list = []
-
-    def add_user_text(self, text: str):
-        self.messages.append({"role": "user", "content": text})
-
-    def add_tool_results(self, results: list[dict]):
-        self.messages.append({
-            "role": "user",
-            "content": [
-                {"type": "tool_result", "tool_use_id": r["id"], "content": r["content"]}
-                for r in results
-            ],
-        })
-
-    async def complete(self) -> TurnResult:
-        response = await anthropic_async.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=2048,
-            system=SYSTEM_PROMPT,
-            tools=CLAUDE_TOOLS,
-            messages=self.messages,
-        )
-        # Store full content objects to preserve thinking block signatures
-        self.messages.append({"role": "assistant", "content": response.content})
-
-        thinking = next((b.thinking for b in response.content if b.type == "thinking"), None)
-        text     = next((b.text     for b in response.content if b.type == "text"),     None)
-        calls    = [
-            ToolCall(id=b.id, name=b.name, input=b.input)
-            for b in response.content if b.type == "tool_use"
-        ]
-        return TurnResult(
-            thinking=thinking,
-            text=text,
-            tool_calls=calls,
-            done=(response.stop_reason == "end_turn"),
-        )
 
 
 class OpenAISession:
@@ -417,23 +381,7 @@ async def agent_events(
     """Run the observe→plan→act loop. Yields plain event dicts (not SSE-formatted)."""
     store = sessions[session_id]
 
-    if provider == "claude":
-        if not anthropic_async:
-            yield {"type": "error", "content": "ANTHROPIC_API_KEY is not configured."}
-            yield {"type": "done"}
-            return
-        prov        = ClaudeSession()
-        model_label = "Claude Haiku 4.5"
-
-    elif provider == "openai":
-        if not openai_client:
-            yield {"type": "error", "content": "OPENAI_API_KEY is not configured."}
-            yield {"type": "done"}
-            return
-        prov        = OpenAISession(openai_client, "gpt-4o-mini")
-        model_label = "GPT-4o Mini"
-
-    elif provider == "gemini":
+    if provider == "gemini":
         if not gemini_client:
             yield {"type": "error", "content": "GOOGLE_API_KEY is not configured."}
             yield {"type": "done"}
@@ -605,8 +553,6 @@ async def monitor_loop():
                         continue
 
                     provider = (
-                        "claude" if ANTHROPIC_KEY else
-                        "openai" if OPENAI_KEY else
                         "gemini" if GOOGLE_KEY else None
                     )
                     if not provider:
@@ -674,8 +620,6 @@ async def serve_ui():
 @app.get("/providers")
 async def get_providers():
     return {
-        "claude": {"label": "Claude Haiku 4.5",      "model": "claude-haiku-4-5-20251001", "available": bool(ANTHROPIC_KEY)},
-        "openai": {"label": "GPT-4o Mini",            "model": "gpt-4o-mini",              "available": bool(OPENAI_KEY)},
         "gemini": {"label": "Gemini 2.0 Flash Lite",  "model": "gemini-2.0-flash-lite",    "available": bool(GOOGLE_KEY)},
     }
 

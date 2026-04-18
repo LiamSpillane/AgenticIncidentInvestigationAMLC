@@ -24,7 +24,6 @@ from typing import AsyncGenerator
 
 import logging
 
-import anthropic
 import httpx
 
 logger = logging.getLogger("agent")
@@ -38,22 +37,20 @@ from pydantic import BaseModel
 # Config
 # ---------------------------------------------------------------------------
 
-BACKEND_URL   = os.getenv("BACKEND_URL",       "http://localhost:8000")
-LOG_FILE      = os.getenv("LOG_FILE",          "/logs/app.log")
-SOURCE_FILE   = os.getenv("SOURCE_FILE",       "/source/main.py")
-ANTHROPIC_KEY = os.getenv("ANTHROPIC_API_KEY", "")
-OPENAI_KEY    = os.getenv("OPENAI_API_KEY",    "")
-GOOGLE_KEY    = os.getenv("GOOGLE_API_KEY",    "")
+BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
+LOG_FILE = os.getenv("LOG_FILE", "/logs/app.log")
+SOURCE_FILE = os.getenv("SOURCE_FILE", "/source/main.py")
+GOOGLE_KEY = os.getenv("GOOGLE_API_KEY", "")
 
 # ---------------------------------------------------------------------------
 # Global state
 # ---------------------------------------------------------------------------
 
-sessions:              dict[str, dict]     = {}
-monitor_subscribers:   list[asyncio.Queue] = []
-active_investigations: dict[str, str]      = {}  # anomaly label → session_id | "pending"
-investigated_anomalies: set[str]           = set()  # anomalies already investigated this incident
-last_metrics:          dict                = {}
+sessions: dict[str, dict] = {}
+monitor_subscribers: list[asyncio.Queue] = []
+active_investigations: dict[str, str] = {}  # anomaly label → session_id | "pending"
+investigated_anomalies: set[str] = set()  # anomalies already investigated this incident
+last_metrics: dict = {}
 
 MUTATING_TOOLS = {"reset_service"}
 
@@ -63,24 +60,27 @@ MUTATING_TOOLS = {"reset_service"}
 
 ANOMALY_THRESHOLDS = {
     "high_error_rate": lambda m: float(m.get("error_rate", 0)) > 0.10,
-    "high_latency":    lambda m: float(m.get("latency_ms", 0)) > 300,
-    "high_memory":     lambda m: float(m.get("memory_usage_mb", 0)) > 150,
+    "high_latency": lambda m: float(m.get("latency_ms", 0)) > 300,
+    "high_memory": lambda m: float(m.get("memory_usage_mb", 0)) > 150,
 }
 
 # ---------------------------------------------------------------------------
 # API clients
 # ---------------------------------------------------------------------------
 
-anthropic_async = anthropic.AsyncAnthropic(api_key=ANTHROPIC_KEY) if ANTHROPIC_KEY else None
-openai_client   = AsyncOpenAI(api_key=OPENAI_KEY) if OPENAI_KEY else None
-gemini_client   = AsyncOpenAI(
-    api_key=GOOGLE_KEY,
-    base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-) if GOOGLE_KEY else None
+gemini_client = (
+    AsyncOpenAI(
+        api_key=GOOGLE_KEY,
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+    )
+    if GOOGLE_KEY
+    else None
+)
 
 # ---------------------------------------------------------------------------
 # Tool implementations
 # ---------------------------------------------------------------------------
+
 
 async def read_source_file() -> str:
     try:
@@ -88,13 +88,15 @@ async def read_source_file() -> str:
             return f.read()
     except FileNotFoundError:
         return f"Source file not found at {SOURCE_FILE}"
-    
+
+
 async def get_metrics() -> str:
     async with httpx.AsyncClient() as http:
         r = await http.get(f"{BACKEND_URL}/metrics", timeout=5.0)
         data = r.json()
         data.pop("failure_mode", None)  # agent must diagnose from metrics, not labels
         return json.dumps(data, indent=2)
+
 
 async def search_logs(query: str, level: str | None = None) -> str:
     try:
@@ -107,6 +109,7 @@ async def search_logs(query: str, level: str | None = None) -> str:
     except FileNotFoundError:
         return f"Log file not found at {LOG_FILE}"
 
+
 async def get_recent_logs(n: int = 25) -> str:
     try:
         with open(LOG_FILE) as f:
@@ -115,25 +118,26 @@ async def get_recent_logs(n: int = 25) -> str:
     except FileNotFoundError:
         return f"Log file not found at {LOG_FILE}"
 
+
 async def reset_service() -> str:
     async with httpx.AsyncClient() as http:
         r = await http.post(f"{BACKEND_URL}/admin/reset", timeout=5.0)
         return json.dumps(r.json(), indent=2)
-    
+
+
 async def get_health() -> str:
     async with httpx.AsyncClient() as http:
         r = await http.get(f"{BACKEND_URL}/health", timeout=5.0)
         return json.dumps(r.json(), indent=2)
 
 
-
 TOOL_HANDLERS = {
-    "get_metrics":      get_metrics,
-    "get_health":       get_health,
-    "search_logs":      search_logs,
-    "get_recent_logs":  get_recent_logs,
+    "get_metrics": get_metrics,
+    "get_health": get_health,
+    "search_logs": search_logs,
+    "get_recent_logs": get_recent_logs,
     "read_source_file": read_source_file,
-    "reset_service":    reset_service,
+    "reset_service": reset_service,
 }
 
 # ---------------------------------------------------------------------------
@@ -163,7 +167,10 @@ _TOOL_DEFS = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Search term to find in log messages"},
+                "query": {
+                    "type": "string",
+                    "description": "Search term to find in log messages",
+                },
                 "level": {
                     "type": "string",
                     "enum": ["ERROR", "WARNING", "INFO"],
@@ -179,7 +186,10 @@ _TOOL_DEFS = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "n": {"type": "integer", "description": "Number of recent log lines (default 50)"},
+                "n": {
+                    "type": "integer",
+                    "description": "Number of recent log lines (default 50)",
+                },
             },
         },
     },
@@ -201,8 +211,6 @@ _TOOL_DEFS = [
         "input_schema": {"type": "object", "properties": {}},
     },
 ]
-
-CLAUDE_TOOLS = _TOOL_DEFS
 
 OPENAI_TOOLS = [
     {
@@ -263,70 +271,28 @@ End every investigation with a structured report:
 # Provider session abstraction
 # ---------------------------------------------------------------------------
 
+
 @dataclass
 class ToolCall:
-    id:    str
-    name:  str
+    id: str
+    name: str
     input: dict
 
 
 @dataclass
 class TurnResult:
-    thinking:   str | None
-    text:       str | None
+    thinking: str | None
+    text: str | None
     tool_calls: list[ToolCall]
-    done:       bool
-
-
-class ClaudeSession:
-    """Maintains Claude-format message history and calls the Anthropic API."""
-
-    def __init__(self):
-        self.messages: list = []
-
-    def add_user_text(self, text: str):
-        self.messages.append({"role": "user", "content": text})
-
-    def add_tool_results(self, results: list[dict]):
-        self.messages.append({
-            "role": "user",
-            "content": [
-                {"type": "tool_result", "tool_use_id": r["id"], "content": r["content"]}
-                for r in results
-            ],
-        })
-
-    async def complete(self) -> TurnResult:
-        response = await anthropic_async.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=2048,
-            system=SYSTEM_PROMPT,
-            tools=CLAUDE_TOOLS,
-            messages=self.messages,
-        )
-        # Store full content objects to preserve thinking block signatures
-        self.messages.append({"role": "assistant", "content": response.content})
-
-        thinking = next((b.thinking for b in response.content if b.type == "thinking"), None)
-        text     = next((b.text     for b in response.content if b.type == "text"),     None)
-        calls    = [
-            ToolCall(id=b.id, name=b.name, input=b.input)
-            for b in response.content if b.type == "tool_use"
-        ]
-        return TurnResult(
-            thinking=thinking,
-            text=text,
-            tool_calls=calls,
-            done=(response.stop_reason == "end_turn"),
-        )
+    done: bool
 
 
 class OpenAISession:
     """Maintains OpenAI-format message history. Works for both OpenAI and Gemini."""
 
     def __init__(self, client: AsyncOpenAI, model: str):
-        self.client   = client
-        self.model    = model
+        self.client = client
+        self.model = model
         self.messages: list = []
 
     def add_user_text(self, text: str):
@@ -334,11 +300,13 @@ class OpenAISession:
 
     def add_tool_results(self, results: list[dict]):
         for r in results:
-            self.messages.append({
-                "role":         "tool",
-                "tool_call_id": r["id"],
-                "content":      r["content"],
-            })
+            self.messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": r["id"],
+                    "content": r["content"],
+                }
+            )
 
     async def complete(self) -> TurnResult:
         msgs = [{"role": "system", "content": SYSTEM_PROMPT}] + self.messages
@@ -349,15 +317,18 @@ class OpenAISession:
             messages=msgs,
         )
         choice = response.choices[0]
-        msg    = choice.message
+        msg = choice.message
 
         asst: dict = {"role": "assistant", "content": msg.content}
         if msg.tool_calls:
             asst["tool_calls"] = [
                 {
-                    "id":       tc.id,
-                    "type":     "function",
-                    "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.function.name,
+                        "arguments": tc.function.arguments,
+                    },
                 }
                 for tc in msg.tool_calls
             ]
@@ -383,6 +354,7 @@ class OpenAISession:
 # SSE helper + broadcast
 # ---------------------------------------------------------------------------
 
+
 def sse(data: dict) -> str:
     return f"data: {json.dumps(data)}\n\n"
 
@@ -406,6 +378,7 @@ async def broadcast(event: dict):
 # Core agentic loop (yields event dicts)
 # ---------------------------------------------------------------------------
 
+
 async def agent_events(
     session_id: str,
     alert: str,
@@ -414,28 +387,12 @@ async def agent_events(
     """Run the observe→plan→act loop. Yields plain event dicts (not SSE-formatted)."""
     store = sessions[session_id]
 
-    if provider == "claude":
-        if not anthropic_async:
-            yield {"type": "error", "content": "ANTHROPIC_API_KEY is not configured."}
-            yield {"type": "done"}
-            return
-        prov        = ClaudeSession()
-        model_label = "Claude Haiku 4.5"
-
-    elif provider == "openai":
-        if not openai_client:
-            yield {"type": "error", "content": "OPENAI_API_KEY is not configured."}
-            yield {"type": "done"}
-            return
-        prov        = OpenAISession(openai_client, "gpt-4o-mini")
-        model_label = "GPT-4o Mini"
-
-    elif provider == "gemini":
+    if provider == "gemini":
         if not gemini_client:
             yield {"type": "error", "content": "GOOGLE_API_KEY is not configured."}
             yield {"type": "done"}
             return
-        prov        = OpenAISession(gemini_client, "gemini-2.0-flash-lite")
+        prov = OpenAISession(gemini_client, "gemini-2.0-flash-lite")
         model_label = "Gemini 2.0 Flash Lite"
 
     else:
@@ -444,7 +401,7 @@ async def agent_events(
         return
 
     yield {"type": "provider", "label": model_label}
-    yield {"type": "status",   "content": "Starting investigation…"}
+    yield {"type": "status", "content": "Starting investigation…"}
 
     prov.add_user_text(alert)
 
@@ -458,7 +415,9 @@ async def agent_events(
             break
 
         if result.thinking:
-            preview = result.thinking[:400] + ("…" if len(result.thinking) > 400 else "")
+            preview = result.thinking[:400] + (
+                "…" if len(result.thinking) > 400 else ""
+            )
             yield {"type": "thinking", "content": preview}
 
         if result.done:
@@ -472,7 +431,10 @@ async def agent_events(
 
             if tc.name in MUTATING_TOOLS:
                 approval_event = asyncio.Event()
-                store["pending_approvals"][tc.id] = {"event": approval_event, "approved": False}
+                store["pending_approvals"][tc.id] = {
+                    "event": approval_event,
+                    "approved": False,
+                }
 
                 yield {"type": "approval_needed", "tool_use_id": tc.id, "name": tc.name}
 
@@ -482,8 +444,12 @@ async def agent_events(
                 except asyncio.TimeoutError:
                     approved = False
 
-                yield {"type": "approval_result", "approved": approved, "name": tc.name,
-                       "tool_use_id": tc.id}
+                yield {
+                    "type": "approval_result",
+                    "approved": approved,
+                    "name": tc.name,
+                    "tool_use_id": tc.id,
+                }
                 result_str = (
                     await TOOL_HANDLERS[tc.name]()
                     if approved
@@ -508,6 +474,7 @@ async def agent_events(
 # Monitored investigation (runs in background, broadcasts to /stream)
 # ---------------------------------------------------------------------------
 
+
 async def run_monitored_investigation(anomaly: str, alert: str, provider: str):
     session_id = str(uuid.uuid4())
     sessions[session_id] = {"pending_approvals": {}}
@@ -523,7 +490,9 @@ async def run_monitored_investigation(anomaly: str, alert: str, provider: str):
         await broadcast({**base, "type": "error", "content": str(exc)})
     finally:
         active_investigations.pop(anomaly, None)
-        investigated_anomalies.add(anomaly)   # don't re-investigate until metrics recover
+        investigated_anomalies.add(
+            anomaly
+        )  # don't re-investigate until metrics recover
         await broadcast({**base, "type": "investigation_end"})
 
 
@@ -531,16 +500,17 @@ async def run_monitored_investigation(anomaly: str, alert: str, provider: str):
 # Alert builder
 # ---------------------------------------------------------------------------
 
+
 def _build_alert(anomaly: str, metrics: dict) -> str:
     """Build an alert message from raw metrics — no diagnosis, just the numbers."""
     error_pct = int(float(metrics.get("error_rate", 0)) * 100)
-    mem_mb    = float(metrics.get("memory_usage_mb", 0))
-    latency   = float(metrics.get("latency_ms", 0))
+    mem_mb = float(metrics.get("memory_usage_mb", 0))
+    latency = float(metrics.get("latency_ms", 0))
     req_count = int(metrics.get("request_count", 0))
     err_count = int(metrics.get("error_count", 0))
 
     header = "ALERT [AUTO]: Service anomaly detected by monitoring.\n"
-    stats  = (
+    stats = (
         f"Current metrics — error_rate: {error_pct}%, latency: {latency:.0f} ms, "
         f"memory: {mem_mb:.0f} MB, requests: {req_count}, errors: {err_count}."
     )
@@ -548,7 +518,9 @@ def _build_alert(anomaly: str, metrics: dict) -> str:
     if anomaly == "high_error_rate":
         trigger = f"Triggered by: error rate ({error_pct}%) exceeded threshold (>10%)."
     elif anomaly == "high_latency":
-        trigger = f"Triggered by: latency ({latency:.0f} ms) exceeded threshold (>300 ms)."
+        trigger = (
+            f"Triggered by: latency ({latency:.0f} ms) exceeded threshold (>300 ms)."
+        )
     elif anomaly == "high_memory":
         trigger = f"Triggered by: memory usage ({mem_mb:.0f} MB) exceeded threshold (>150 MB)."
     else:
@@ -565,13 +537,14 @@ def _build_alert(anomaly: str, metrics: dict) -> str:
 # Background monitoring loop
 # ---------------------------------------------------------------------------
 
+
 async def monitor_loop():
     """Poll backend metrics every 30 s. Auto-trigger investigation on anomaly detection."""
     await asyncio.sleep(10)  # give backend time to be healthy
 
     while True:
         try:
-            raw     = await get_metrics()
+            raw = await get_metrics()
             metrics = json.loads(raw)
             last_metrics.update(metrics)
 
@@ -579,8 +552,7 @@ async def monitor_loop():
 
             # Detect which anomalies are currently firing
             firing = {
-                label for label, check in ANOMALY_THRESHOLDS.items()
-                if check(metrics)
+                label for label, check in ANOMALY_THRESHOLDS.items() if check(metrics)
             }
 
             if not firing:
@@ -598,22 +570,22 @@ async def monitor_loop():
                         logger.debug("Skipping %r — investigation in progress", anomaly)
                         continue
 
-                    provider = (
-                        "claude" if ANTHROPIC_KEY else
-                        "openai" if OPENAI_KEY else
-                        "gemini" if GOOGLE_KEY else None
-                    )
+                    provider = "gemini" if GOOGLE_KEY else None
                     if not provider:
-                        logger.warning("Anomaly %r detected but no API keys configured", anomaly)
+                        logger.warning(
+                            "Anomaly %r detected but no API keys configured", anomaly
+                        )
                         continue
 
                     active_investigations[anomaly] = "pending"
                     alert = _build_alert(anomaly, metrics)
-                    await broadcast({
-                        "type":    "alert_triggered",
-                        "anomaly": anomaly,
-                        "alert":   alert,
-                    })
+                    await broadcast(
+                        {
+                            "type": "alert_triggered",
+                            "anomaly": anomaly,
+                            "alert": alert,
+                        }
+                    )
                     asyncio.create_task(
                         run_monitored_investigation(anomaly, alert, provider)
                     )
@@ -627,6 +599,7 @@ async def monitor_loop():
 # ---------------------------------------------------------------------------
 # App lifespan (starts monitor on startup)
 # ---------------------------------------------------------------------------
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -653,8 +626,9 @@ app.add_middleware(
 # Routes
 # ---------------------------------------------------------------------------
 
+
 class InvestigateRequest(BaseModel):
-    alert:    str
+    alert: str
     provider: str = "claude"
 
 
@@ -668,9 +642,11 @@ async def serve_ui():
 @app.get("/providers")
 async def get_providers():
     return {
-        "claude": {"label": "Claude Haiku 4.5",      "model": "claude-haiku-4-5-20251001", "available": bool(ANTHROPIC_KEY)},
-        "openai": {"label": "GPT-4o Mini",            "model": "gpt-4o-mini",              "available": bool(OPENAI_KEY)},
-        "gemini": {"label": "Gemini 2.0 Flash Lite",  "model": "gemini-2.0-flash-lite",    "available": bool(GOOGLE_KEY)},
+        "gemini": {
+            "label": "Gemini 2.0 Flash Lite",
+            "model": "gemini-2.0-flash-lite",
+            "available": bool(GOOGLE_KEY),
+        },
     }
 
 
@@ -702,9 +678,9 @@ async def stream_events(request: Request):
         generate(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control":    "no-cache",
+            "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
-            "Connection":       "keep-alive",
+            "Connection": "keep-alive",
         },
     )
 
@@ -755,7 +731,9 @@ async def _resolve(session_id: str, tool_use_id: str, approved: bool) -> dict:
         raise HTTPException(status_code=404, detail="Session not found")
     pending = session["pending_approvals"].get(tool_use_id)
     if not pending:
-        raise HTTPException(status_code=404, detail="No pending approval for this tool call")
+        raise HTTPException(
+            status_code=404, detail="No pending approval for this tool call"
+        )
     pending["approved"] = approved
     pending["event"].set()
     return {"ok": True, "approved": approved}

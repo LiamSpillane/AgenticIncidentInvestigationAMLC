@@ -3,6 +3,4 @@
 .env
 .DS_Store
 node_modules
-*log*
 *.log
-backend/logs/app.log
